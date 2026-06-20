@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+import glob
+import json
+import math
+import random
+import socket
+import fcntl
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GtkLayerShell, GLib
+import cairo
+
+STICKER_DIR = os.path.expanduser("~/Pictures/stickers/noback")
+WAYBAR_HEIGHT = 26
+EDGE_MARGIN = 16
+SIZE_CHOICES = [180, 260, 340, 430]
+MAX_TILT_DEG = 30
+MAX_WORKSPACES = 9
+LOCK_PATH = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "desktop-stickers.lock"
+)
+
+
+def acquire_lock():
+    fp = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("already running", file=sys.stderr)
+        sys.exit(0)
+    fp.write(str(os.getpid()))
+    fp.flush()
+    return fp
+
+
+def load_pixbuf(path, longest_side):
+    src = GdkPixbuf.Pixbuf.new_from_file(path)
+    sw, sh = src.get_width(), src.get_height()
+    scale = longest_side / float(max(sw, sh))
+    nw = max(1, int(round(sw * scale)))
+    nh = max(1, int(round(sh * scale)))
+    return src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+
+
+def build_assignments(screen_w, screen_h):
+    files = sorted(glob.glob(os.path.join(STICKER_DIR, "*.png")))
+    files += sorted(glob.glob(os.path.join(STICKER_DIR, "*.PNG")))
+    files = list(dict.fromkeys(files))
+    if not files:
+        print(f"no stickers found in {STICKER_DIR}", file=sys.stderr)
+        return {}
+
+    random.shuffle(files)
+    n = min(len(files), MAX_WORKSPACES)
+    top_min = WAYBAR_HEIGHT + EDGE_MARGIN
+    assignments = {}
+
+    for ws in range(1, n + 1):
+        path = files[ws - 1]
+        try:
+            pb = load_pixbuf(path, random.choice(SIZE_CHOICES))
+        except Exception as exc:
+            print(f"failed to load {path}: {exc}", file=sys.stderr)
+            continue
+
+        w, h = pb.get_width(), pb.get_height()
+        angle = math.radians(random.uniform(-MAX_TILT_DEG, MAX_TILT_DEG))
+        c, s = abs(math.cos(angle)), abs(math.sin(angle))
+        bw = w * c + h * s
+        bh = w * s + h * c
+
+        x = random.randint(EDGE_MARGIN, max(EDGE_MARGIN, int(screen_w - bw - EDGE_MARGIN)))
+        y = random.randint(top_min, max(top_min, int(screen_h - bh - EDGE_MARGIN)))
+        assignments[ws] = (pb, x + bw / 2.0, y + bh / 2.0, w, h, angle)
+
+    return assignments
+
+
+class StickerSurface:
+    def __init__(self):
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        geo = monitor.get_geometry()
+        self.screen_w, self.screen_h = geo.width, geo.height
+
+        self.assignments = build_assignments(self.screen_w, self.screen_h)
+        self.current_ws = self._query_active_workspace()
+
+        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.win.set_app_paintable(True)
+        visual = self.win.get_screen().get_rgba_visual()
+        if visual:
+            self.win.set_visual(visual)
+
+        GtkLayerShell.init_for_window(self.win)
+        GtkLayerShell.set_namespace(self.win, "desktop-stickers")
+        GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.BOTTOM)
+        for edge in (GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT,
+                     GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM):
+            GtkLayerShell.set_anchor(self.win, edge, True)
+        GtkLayerShell.set_exclusive_zone(self.win, -1)
+        GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.NONE)
+
+        self.area = Gtk.DrawingArea()
+        self.area.connect("draw", self.on_draw)
+        self.win.add(self.area)
+
+        self.win.connect("realize", self._make_passthrough)
+        self.area.connect("realize", self._make_passthrough)
+        self.win.connect("destroy", Gtk.main_quit)
+        self.win.show_all()
+
+    @staticmethod
+    def _make_passthrough(widget):
+        gdkwin = widget.get_window()
+        if gdkwin:
+            gdkwin.input_shape_combine_region(cairo.Region(), 0, 0)
+
+    @staticmethod
+    def _query_active_workspace():
+        try:
+            return int(json.loads(os.popen("hyprctl activeworkspace -j").read()).get("id", 1))
+        except Exception:
+            return 1
+
+    def on_draw(self, _widget, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        item = self.assignments.get(self.current_ws)
+        if item:
+            pb, cx, cy, w, h, angle = item
+            cr.save()
+            cr.translate(cx, cy)
+            cr.rotate(angle)
+            Gdk.cairo_set_source_pixbuf(cr, pb, -w / 2.0, -h / 2.0)
+            cr.paint()
+            cr.restore()
+        return False
+
+    def set_workspace(self, ws_id):
+        if ws_id != self.current_ws:
+            self.current_ws = ws_id
+            self.area.queue_draw()
+
+
+class HyprListener:
+    def __init__(self, surface):
+        self.surface = surface
+        self.buf = b""
+        his = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        if not his:
+            return
+        path = os.path.join(runtime, "hypr", his, ".socket2.sock")
+        try:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(path)
+            self.sock.setblocking(False)
+        except OSError as exc:
+            print(f"socket error: {exc}", file=sys.stderr)
+            return
+        GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN | GLib.IO_HUP, self.on_data)
+
+    def on_data(self, _fd, condition):
+        if condition & GLib.IO_HUP:
+            return False
+        try:
+            chunk = self.sock.recv(4096)
+        except BlockingIOError:
+            return True
+        if not chunk:
+            return False
+        self.buf += chunk
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            self._handle(line.decode("utf-8", "replace"))
+        return True
+
+    def _handle(self, line):
+        if ">>" not in line:
+            return
+        event, _, data = line.partition(">>")
+        ws_str = None
+        if event == "workspacev2":
+            ws_str = data.split(",", 1)[0]
+        elif event == "workspace":
+            ws_str = data
+        elif event == "focusedmonv2":
+            parts = data.rsplit(",", 1)
+            if len(parts) == 2:
+                ws_str = parts[1]
+        if ws_str is None:
+            return
+        try:
+            self.surface.set_workspace(int(ws_str))
+        except ValueError:
+            self.surface.set_workspace(-1)
+
+
+def main():
+    _lock = acquire_lock()
+    surface = StickerSurface()
+    HyprListener(surface)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
